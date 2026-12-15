@@ -1,11 +1,14 @@
 /**
  * The browser-facing RPC channel for the skill manager.
  *
- * Connection owns the shared `/api` channel and can host one interceptor there,
- * which the Typert gateway already claims. A feature that needs its own
- * authenticated endpoint therefore registers a prefix route on the web server —
- * exactly what the gateway itself does for its Remote-stream upgrade route —
- * and applies Connection's trust fence before doing any work.
+ * The endpoint is a prefix route registered on the DSH web server with
+ * `auth: 'required'` (see `lib/index.js`). DSH WebServer admission owns
+ * authentication and source checks: this handler only runs for an admitted
+ * request, so it does no cookie, Host, or Origin work and never answers
+ * `401`/`403` itself. Connection's authorization listener supplies the
+ * credential and source decisions through its registered authentication
+ * providers; without a decision, a `required` route is refused with `503`
+ * before it reaches this module.
  *
  * The wire format is Connection's own unary envelope, unchanged, so the browser
  * half can keep using `ctx.connection.rpc.call('/skill-manager', …)`:
@@ -138,19 +141,14 @@ function readJsonBody(req) {
 
 /**
  * Serve one request on the manager channel.
- * @param options - `channel`, `connection` (for the trust fence), and `dispatch`.
+ * @param options - `channel` and `dispatch`. Admission is owned by the
+ * WebServer route declaration; this function takes no connection/auth option.
  * @param req - node:http request.
  * @param res - node:http response.
  * @returns when the response has been written.
  */
 export async function serveChannelRequest(options, req, res) {
-  const { channel, connection, dispatch } = options
-  const rejection = connection.requestRejection(req)
-  if (rejection !== undefined) {
-    res.writeHead(rejection, { 'content-type': 'text/plain' })
-    res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
-    return
-  }
+  const { channel, dispatch } = options
   let pathname
   try {
     pathname = new URL(req.url ?? '/', 'http://dsh.invalid').pathname

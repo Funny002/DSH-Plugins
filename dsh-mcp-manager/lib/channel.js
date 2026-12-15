@@ -1,11 +1,13 @@
 /**
  * The browser-facing RPC channel for the MCP manager.
  *
- * Connection owns the shared `/api` channel and can host one interceptor there,
- * which the Typert gateway already claims. A feature that needs its own
- * authenticated endpoint therefore registers a prefix route on the web server —
- * exactly what the gateway itself does for its Remote-stream upgrade route —
- * and applies Connection's trust fence before doing any work.
+ * The channel is an authenticated prefix route on DSH's web server
+ * (`webServer.register({ kind: 'prefix', path: '/mcp-manager', auth: 'required' })`).
+ * WebServer owns admission: it applies Connection's source checks and the
+ * configured credential providers before dispatching to this handler, so the
+ * plugin performs no Host/Origin/cookie check itself and never reads a
+ * `connection` service. A request that reaches this module has already been
+ * admitted; an unauthenticated one never does.
  *
  * The wire format is Connection's own unary envelope, unchanged, so the browser
  * half can keep using `ctx.connection.rpc.call('/mcp-manager', …)`:
@@ -109,11 +111,12 @@ function readJsonBody(req) {
 /**
  * Serve one request on the manager channel.
  *
- * A transport-level throw (a broken socket, a `requestRejection` that itself
- * throws) must still produce a response: an unhandled rejection here would be a
- * process-level warning and the browser would wait for a reply that never comes.
+ * WebServer has already admitted the request when this runs. A transport-level
+ * throw (a broken socket, an unexpected handler error) must still produce a
+ * response: an unhandled rejection here would be a process-level warning and
+ * the browser would wait for a reply that never comes.
  *
- * @param options - `channel`, `connection` (for the trust fence), and `dispatch`.
+ * @param options - `channel` and `dispatch`.
  * @param req - node:http request.
  * @param res - node:http response.
  * @returns when the response has been written.
@@ -133,19 +136,13 @@ export async function serveChannelRequest(options, req, res) {
 
 /**
  * The actual request pipeline behind {@link serveChannelRequest}.
- * @param options - `channel`, `connection`, and `dispatch`.
+ * @param options - `channel` and `dispatch`.
  * @param req - node:http request.
  * @param res - node:http response.
  * @returns when the response has been written.
  */
 async function handleChannelRequest(options, req, res) {
-  const { channel, connection, dispatch } = options
-  const rejection = connection.requestRejection(req)
-  if (rejection !== undefined) {
-    res.writeHead(rejection, { 'content-type': 'text/plain' })
-    res.end(rejection === 401 ? 'unauthorized' : 'forbidden')
-    return
-  }
+  const { channel, dispatch } = options
   const endpoint = endpointFromPath(channel, new URL(req.url ?? '/', 'http://dsh.invalid').pathname)
   if (req.method !== 'POST' || endpoint === undefined) {
     res.writeHead(404, { 'content-type': 'text/plain' })

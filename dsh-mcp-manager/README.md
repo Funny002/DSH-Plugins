@@ -13,7 +13,7 @@ dsh-mcp-manager/
 ├── lib/
 │   ├── index.js           # Host 入口：McpManager（Service）、配置 schema、行挂载模式判定
 │   ├── supervisor.js      # 每个服务器一条受监督连接：世代、退避重连、工具注册/注销、过滤、指标
-│   ├── channel.js         # 浏览器 RPC 通道（复用 Connection 的 unary envelope + 信任栅栏）
+│   ├── channel.js         # 浏览器 RPC 通道（WebServer 认证前缀路由 + Connection unary envelope）
 │   ├── patch-file.js      # cordis.patch.yml 受管区块的读写（insert / override 两种形态）
 │   ├── naming.js          # mcp__<server>__<tool> 命名契约与内容投影
 │   ├── version.js         # 从 package.json 读版本（Host 握手与设置页徽标共用一份）
@@ -35,7 +35,7 @@ dsh-mcp-manager/
 
 ```sh
 dsh plugin --profile web add ./dsh-mcp-manager            # 本地目录：pnpm 链接该 checkout
-dsh plugin --profile web add ./dsh-mcp-manager-0.2.0.tgz  # 或交付 tarball
+dsh plugin --profile web add ./dsh-mcp-manager-0.3.1.tgz  # 或交付 tarball
 dsh plugin --profile web remove dsh-mcp-manager           # 连带移除依赖与组合层
 ```
 
@@ -44,6 +44,7 @@ dsh plugin --profile web remove dsh-mcp-manager           # 连带移除依赖�
 - 用 `dsh --profile web --dump-config` 可以看到 `# == dsh-mcp-manager` 这一层，不启动也能确认组合正确。
 - 以 `link:` 安装的 checkout 保留自己的 `node_modules`：`pnpm install` 一次的产物（`dependencies` 是 MCP SDK 与 zod，`devDependencies` 是 cordis/schemastery，用于本地跑测试）。改代码后**重启 profile** 即生效，不再需要手工拷贝。
 - 本包的 `peerDependencies` 只有 `@deepseek-ai/cordis` 与 `@deepseek-ai/schemastery`。Cordis 的服务协议走 `Symbol.for`，链接安装时宿主与本包的副本可以共存。
+- 本包在 `package.json` 的 `engines.dsh` 声明支持 `^0.3.0-rc.2`（DSH 0.3 线）：浏览器通道依赖当前 WebServer 路由准入契约（`auth: 'required'`）。
 
 ### 设置页写回什么
 
@@ -107,7 +108,7 @@ config:
 **Host 半侧**（`lib/index.js`）
 
 1. 为每个启用的定义建立 `McpServerSupervisor`；提供 `mcpManager` 服务（Cordis Service，随 fiber 自动注销）：`list()`、`tools()`、`add()`、`update()`、`remove()`、`setEnabled()`、`refresh()`、`probe()`、`dispatch()`。
-2. 在 `ctx.inject(['connection','webServer'], …)` 里注册 `/mcp-manager` 前缀路由：先跑 Connection 的 Host/Origin + 浏览器 cookie 校验（未认证返回 401/403），再解析 Connection 的 unary envelope 并转发给 `dispatch()`。任何传输层异常都会变成响应（500），不会留下悬空的 Promise。
+2. 在 `ctx.inject(['webServer'], …)` 里注册 `/mcp-manager` 前缀路由，并显式声明 `auth: 'required'`：DSH WebServer 负责准入（Connection 的 Host/Origin 源检查与已配置凭据提供方的 cookie 认证都在路由准入链里完成，未通过者不会到达插件处理器）。插件本身不跑认证栅栏、也不返回 401/403，只解析 Connection 的 unary envelope 并转发给 `dispatch()`。任何传输层异常都会变成响应（500），不会留下悬空的 Promise。
 3. 每次变更先写 patch 区块（写入前回读校验模式与服务器列表，写坏就拒绝落盘），再把变更应用到当前 generation 的 supervisor —— 因此在 live 重载到达之前，启停和工具注册/注销就已经生效。变更按**一条串行链**执行（计划 → 落盘 → 运行时替换），所以两个并发的设置页操作不会用陈旧的定义列表互相覆盖，也不会重复 dispose 同一个 supervisor。
 4. 写文件用「pid+时间戳唯一临时文件 → fsync → rename」，并保留原文件的换行风格（CRLF）与权限位：一次保存只改受管区块，不会把整份 patch 文件变成 LF 全量 diff，崩溃也不会留下空文件。
 
@@ -115,7 +116,7 @@ config:
 
 - 一个 lazy-CJS factory 产物，通过 `window.__ModuleLoader__.load({ id: 'dsh-mcp-manager', factory })` 注册，只 `require('react')`（平台基线模块），因此不需要构建步骤。
 - 在 `settings.section` 注册 id 为 `mcp-servers` 的设置页（order 25）。**展示要点**：
-  - 标题右侧是**版本徽标**（`v0.3.0`）：版本号由宿主从本包 `package.json` 读取后随 `state` 快照下发，因此页面上显示的永远是实际加载的那份代码的版本；读不到时（或旧宿主）不渲染徽标，而不是显示一个假的 `v`。
+  - 标题右侧是**版本徽标**（`v0.3.1`）：版本号由宿主从本包 `package.json` 读取后随 `state` 快照下发，因此页面上显示的永远是实际加载的那份代码的版本；读不到时（或旧宿主）不渲染徽标，而不是显示一个假的 `v`。
   - 顶部汇总：服务器 / 已启用 / 已连接 / 工具数，有服务器正在重连时额外显示「重连 n」。
   - 每张卡片头部：名称、传输方式、状态徽标；重连中额外显示「2/5 · 1.8 秒后重试」，并按秒倒计时（只在有服务器重连时启用 1 秒 tick，其余时间跟随 8 秒状态轮询）。有工具被过滤时显示「已过滤 n」。操作按钮成组靠右，窄面板下整组换行而不是从中间断开。
   - **默认折叠，按需展开**：卡片只显示身份行、单行目标（超长省略）、错误（若有）和一行入口「详情 / 工具列表 (n)」，把每张卡片的阅读量压到 3 行左右。两个入口互相独立，展开状态由设置页记住，状态轮询不会把它们收起来。
@@ -148,13 +149,15 @@ config:
 
 业务失败以 `200` + `{ ok: false, error }` 返回（浏览器半侧折叠成错误提示）；只有传输层问题用非 200。
 
+路由准入由 WebServer 负责：`/mcp-manager` 声明 `auth: 'required'`，未认证请求在到达本插件前就被 DSH 的准入链拒绝（401/403/503 由 WebServer 与 Connection 的准入决定），插件自己不返回这些状态。
+
 ## 验证
 
 离线（在 checkout 里 `pnpm install` 之后，无需 Harness）：
 
 ```sh
-node test/check-host.mjs      # 配置、重连策略、连接超时、工具过滤、输出 schema、命名、投影、patch 区块两种形态
-node test/check-channel.mjs   # RPC envelope、401/404/413/415/400 分支
+node test/check-host.mjs      # 配置、重连策略、连接超时、工具过滤、输出 schema、命名、投影、patch 区块两种形态、WebServer 路由注册（auth required）
+node test/check-channel.mjs   # RPC envelope、404/413/415/400 分支、无 connection 依赖回归
 node test/check-client.mjs    # bundle 注册、78 条文案完整性、组件结构与展示层断言、轮询合并
 node test/check-e2e.mjs       # 真实 fixture：stdio 连接/调用、断线重连后工具仍在、握手超时不残留子进程、
                               #   stderr 限流、工具过滤、禁用不连接、调用指标、分页上限，
@@ -200,4 +203,3 @@ node test/verify-live.mjs http://127.0.0.1:3080 <token-from-launch-line>
 - 受管区块由设置页重写；想手工固定模块定位，可以把 `override` 区块换成 `insert` 形态并写明 `name:`，或直接在 `cordis.patch.yml` 里加自己的行（注意不要与 bundle 层重复）。
 - 首次运行 `npx` 类服务器时冷启动可能超过默认的 30 秒连接超时：把该服务器的 `connectTimeoutMs` 调到 `120000` 左右，而不是关掉重连。超时信息会写进卡片的「最近错误」。
 - 性能基线（`node test/bench-bridge.mjs`，Windows 11 / Node 26，202 个工具）：连接约 0.3 秒，工具调用往返 p50 约 0.4 毫秒，200 工具的完整状态快照约 21 KB、轻量轮询快照约 0.8 KB；空转 10 次「连接→注销」不增长句柄。
-

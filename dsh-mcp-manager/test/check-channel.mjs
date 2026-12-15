@@ -3,6 +3,11 @@
  * request-body limits, and every failure branch, driven through fake node:http
  * request/response objects.
  *
+ * WebServer owns authentication (`auth: 'required'` on the route), so the
+ * channel is exercised here with no `connection` option and no auth plumbing at
+ * all — a regression guard against the removed
+ * `connection.requestRejection` call.
+ *
  *   node test/check-channel.mjs
  */
 import { EventEmitter } from 'node:events'
@@ -47,7 +52,6 @@ function makeResponse() {
   return response
 }
 
-const connection = { requestRejection: () => undefined }
 const dispatch = async (endpoint, payload) => {
   if (endpoint === 'boom') throw new Error('dispatch exploded')
   return { endpoint, payload }
@@ -60,30 +64,20 @@ check('nested endpoint extraction', endpointFromPath('/mcp-manager', '/mcp-manag
 check('foreign path is ignored', endpointFromPath('/mcp-manager', '/mcp-manager') === undefined)
 check('traversal is ignored', endpointFromPath('/mcp-manager', '/mcp-manager/../secret') === undefined)
 
-// ── trust fence ─────────────────────────────────────────────────────────────
+// ── no connection/auth plumbing ─────────────────────────────────────────────
+// WebServer admits the route (`auth: 'required'`); the channel itself has no
+// Connection dependency. A valid request must be served with no `connection`
+// option present at all, which fails if the old
+// `connection.requestRejection` call is reintroduced.
 {
   const response = makeResponse()
-  await serveChannelRequest({ channel: '/mcp-manager', connection: { requestRejection: () => 401 }, dispatch }, makeRequest(), response)
-  check('unauthenticated request is 401', response.status === 401 && response.body === 'unauthorized')
-}
-
-// A rejection function that itself throws must still produce a response.
-{
-  const response = makeResponse()
-  await serveChannelRequest(
-    {
-      channel: '/mcp-manager',
-      connection: {
-        requestRejection: () => {
-          throw new Error('cookie store unavailable')
-        },
-      },
-      dispatch,
-    },
-    makeRequest(),
-    response,
+  await serveChannelRequest({ channel: '/mcp-manager', dispatch }, makeRequest({ body: envelope('r0', 'state', { ok: true }) }), response)
+  const parsed = JSON.parse(response.body)
+  check(
+    'channel serves without a connection option',
+    response.status === 200 && parsed.type === 'server-response' && parsed.result.ok === true,
+    `${response.status} ${response.body}`,
   )
-  check('a throwing trust fence becomes a 500', response.status === 500 && response.body === 'internal error', String(response.status))
 }
 
 // A client that disconnects mid-upload must not leave the handler pending.
@@ -98,7 +92,7 @@ check('traversal is ignored', endpointFromPath('/mcp-manager', '/mcp-manager/../
   })
   const response = makeResponse()
   const settled = await Promise.race([
-    serveChannelRequest({ channel: '/mcp-manager', connection, dispatch }, request, response).then(() => 'settled'),
+    serveChannelRequest({ channel: '/mcp-manager', dispatch }, request, response).then(() => 'settled'),
     new Promise((resolve) => setTimeout(() => resolve('hung'), 1000)),
   ])
   check('an aborted upload settles', settled === 'settled')
@@ -112,14 +106,14 @@ for (const [label, options, status] of [
   ['malformed JSON is 400', { body: '{not json' }, 400],
 ]) {
   const response = makeResponse()
-  await serveChannelRequest({ channel: '/mcp-manager', connection, dispatch }, makeRequest(options), response)
+  await serveChannelRequest({ channel: '/mcp-manager', dispatch }, makeRequest(options), response)
   check(label, response.status === status, `got ${String(response.status)}`)
 }
 
 // ── envelope branches ───────────────────────────────────────────────────────
 {
   const response = makeResponse()
-  await serveChannelRequest({ channel: '/mcp-manager', connection, dispatch }, makeRequest({ body: JSON.stringify({ method: 'state' }) }), response)
+  await serveChannelRequest({ channel: '/mcp-manager', dispatch }, makeRequest({ body: JSON.stringify({ method: 'state' }) }), response)
   const parsed = JSON.parse(response.body)
   check('invalid envelope is a 200 failure', response.status === 200 && parsed.result.ok === false)
   check('invalid envelope code', parsed.result.error.code === 'gateway/bad-request')
@@ -127,28 +121,28 @@ for (const [label, options, status] of [
 }
 {
   const response = makeResponse()
-  await serveChannelRequest({ channel: '/mcp-manager', connection, dispatch }, makeRequest({ body: envelope('r1', 'other') }), response)
+  await serveChannelRequest({ channel: '/mcp-manager', dispatch }, makeRequest({ body: envelope('r1', 'other') }), response)
   const parsed = JSON.parse(response.body)
   check('method mismatch is refused', parsed.result.ok === false && parsed.result.error.message.includes('does not match endpoint'))
 }
 {
   const oversized = JSON.stringify({ type: 'client-request', rpcId: 'r2', method: 'state', payload: { pad: 'x'.repeat(300000) } })
   const response = makeResponse()
-  await serveChannelRequest({ channel: '/mcp-manager', connection, dispatch }, makeRequest({ body: oversized }), response)
+  await serveChannelRequest({ channel: '/mcp-manager', dispatch }, makeRequest({ body: oversized }), response)
   check('oversized body is 413', response.status === 413, `got ${String(response.status)}`)
 }
 
 // ── success and dispatch failure ────────────────────────────────────────────
 {
   const response = makeResponse()
-  await serveChannelRequest({ channel: '/mcp-manager', connection, dispatch }, makeRequest({ body: envelope('r3', 'state', { a: 1 }) }), response)
+  await serveChannelRequest({ channel: '/mcp-manager', dispatch }, makeRequest({ body: envelope('r3', 'state', { a: 1 }) }), response)
   const parsed = JSON.parse(response.body)
   check('success envelope', response.status === 200 && parsed.type === 'server-response' && parsed.rpcId === 'r3' && parsed.result.ok === true)
   check('payload is forwarded', parsed.result.value.endpoint === 'state' && parsed.result.value.payload.a === 1)
 }
 {
   const response = makeResponse()
-  await serveChannelRequest({ channel: '/mcp-manager', connection, dispatch }, makeRequest({ url: '/mcp-manager/boom', body: envelope('r4', 'boom') }), response)
+  await serveChannelRequest({ channel: '/mcp-manager', dispatch }, makeRequest({ url: '/mcp-manager/boom', body: envelope('r4', 'boom') }), response)
   const parsed = JSON.parse(response.body)
   check('dispatch failure is a 200 failure branch', response.status === 200 && parsed.result.ok === false)
   check('dispatch failure names the endpoint', parsed.result.error.code === 'mcp-manager/boom' && parsed.result.error.message === 'dispatch exploded')
@@ -159,7 +153,7 @@ for (const [label, options, status] of [
   // sends `{}` and a new one that sends `{ includeTools: false }` both work.
   const response = makeResponse()
   await serveChannelRequest(
-    { channel: '/mcp-manager', connection, dispatch },
+    { channel: '/mcp-manager', dispatch },
     makeRequest({ body: envelope('r6', 'state', { includeTools: false }) }),
     response,
   )

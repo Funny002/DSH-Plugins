@@ -142,7 +142,7 @@ const strictT = (key) => {
 
 const snapshot = {
   generation: 1,
-  version: '0.3.0',
+  version: '0.3.1',
   rowId: 'mcp-manager',
   channel: { path: '/mcp-manager', state: 'registered', error: '' },
   patchFile: 'C:/Users/x/.dsh/profiles/web/cordis.patch.yml',
@@ -539,7 +539,7 @@ function findElement(node, predicate) {
     text,
   )
   check('the loaded page summarises the live state', text.includes('重连'), text)
-  check('the page identifies its version', text.includes('v0.3.0'), text)
+  check('the page identifies its version', text.includes('v0.3.1'), text)
 }
 
 {
@@ -551,7 +551,7 @@ function findElement(node, predicate) {
     close: () => {},
   })
   const text = collectText(await legacy.settle()).join(' | ')
-  check('an unversioned host renders no badge', !text.includes('v0.3.0') && !/ \| v \| /.test(text), text)
+  check('an unversioned host renders no badge', !text.includes('v0.3.1') && !/ \| v \| /.test(text), text)
   check('the page still renders without a version', text.includes('MCP 服务器'), text)
 }
 

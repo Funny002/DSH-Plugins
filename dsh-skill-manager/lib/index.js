@@ -16,8 +16,9 @@
  *    reported as an issue and can be deleted from the page, so an unreadable
  *    skill is never a dead end nobody can fix.
  * 3. **Answer.** It provides the `skillManager` service and an authenticated
- *    `/skill-manager` RPC channel on `ctx.connection`, which is how the browser
- *    settings page reads the catalog and mutates skill files.
+ *    `/skill-manager` RPC prefix route on `ctx.webServer`; DSH WebServer route
+ *    admission decides who may call it, and the browser settings page reads the
+ *    catalog and mutates skill files through that route.
  *
  * There is no configurable root list and no persisted server/skill definition:
  * the skill files are the whole state, so the only configuration is an optional
@@ -670,18 +671,26 @@ export function apply(ctx, config) {
    * through `ctx.connection.rpc.handle`: Connection hosts one interceptor on the
    * shared `/api` channel and the Typert gateway already owns it, and its
    * per-channel route registration resolves `webServer` through the service's
-   * own bound context. A prefix route plus `connection.requestRejection` is the
-   * same shape the gateway uses for its Remote-stream upgrade route, and the
-   * envelope it speaks is Connection's, so the browser half still calls
+   * own bound context. A prefix route on `webServer` is the same shape the
+   * gateway uses for its Remote-stream upgrade route, and the envelope it
+   * speaks is Connection's, so the browser half still calls
    * `ctx.connection.rpc.call(CHANNEL, …)`.
+   *
+   * Admission belongs to WebServer, not to this plugin: `auth: 'required'`
+   * (already the default, stated explicitly as defense in depth) admits only a
+   * request with a live Peer. Connection's authorization listener — with the
+   * authentication providers registered to it — supplies the credential and
+   * Host/Origin source checks; without an authorization decision the route is
+   * refused with 503 before the handler runs. The handler therefore does no
+   * credential work of its own.
    */
-  ctx.inject(['connection', 'webServer'], (webCtx) => {
+  ctx.inject(['webServer'], (webCtx) => {
     try {
-      const connection = webCtx.connection
       webCtx.effect(() => {
         const disposeRoute = webCtx.webServer.register({
           kind: 'prefix',
           path: CHANNEL,
+          auth: 'required',
           handler: (req, res) => {
             /*
              * The route handler cannot await, so it must own the rejection: an
@@ -691,7 +700,6 @@ export function apply(ctx, config) {
             serveChannelRequest(
               {
                 channel: CHANNEL,
-                connection,
                 dispatch: (endpoint, payload) => manager.dispatch(endpoint, payload),
               },
               req,

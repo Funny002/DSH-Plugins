@@ -12,8 +12,10 @@
  *    (the `web` profile runs with `patchReload: live`) as soon as the file
  *    lands.
  * 3. **Answer.** It provides the `mcpManager` service and an authenticated
- *    `/mcp-manager` RPC channel on `ctx.connection`, which is how the browser
- *    settings page reads status and mutates the server set.
+ *    `/mcp-manager` RPC channel on `ctx.webServer`, which is how the browser
+ *    settings page reads status and mutates the server set. The route declares
+ *    `auth: 'required'`, so DSH WebServer admission runs before this plugin
+ *    sees a request.
  *
  * The class is registered as a Cordis `Service`, so HMR disposal and
  * re-registration are automatic: a hot swap disposes the old instance —
@@ -356,7 +358,8 @@ export class McpManager extends Service {
   channel = { path: CHANNEL, state: 'pending', error: '' }
 
   /**
-   * @param ctx - host plugin context carrying `tools` and (usually) `connection`.
+   * @param ctx - host plugin context carrying `tools`; the browser channel
+   *   additionally awaits `webServer`.
    * @param config - resolved row config.
    */
   constructor(ctx, config) {
@@ -722,24 +725,27 @@ export function apply(ctx, config) {
    * through `ctx.connection.rpc.handle`: Connection hosts one interceptor on the
    * shared `/api` channel and the Typert gateway already owns it, and its
    * per-channel route registration resolves `webServer` through the service's own
-   * bound context. A prefix route plus `connection.requestRejection` is the same
-   * shape the gateway uses for its Remote-stream upgrade route, and the envelope
+   * bound context. A prefix route declares its own admission: this one sets
+   * `auth: 'required'`, so WebServer (with Connection's source checks and the
+   * configured credential providers) decides whether a request reaches the
+   * handler. The handler therefore does no authentication itself; the envelope
    * it speaks is Connection's, so the browser half still calls
    * `ctx.connection.rpc.call(CHANNEL, …)`.
    */
-  ctx.inject(['connection', 'webServer'], (webCtx) => {
+  ctx.inject(['webServer'], (webCtx) => {
     try {
-      const connection = webCtx.connection
       webCtx.effect(
         () =>
           webCtx.webServer.register({
             kind: 'prefix',
             path: CHANNEL,
+            // Explicit even though WebServer defaults to required: this route
+            // must never become reachable without an admitted Peer.
+            auth: 'required',
             handler: (req, res) => {
               void serveChannelRequest(
                 {
                   channel: CHANNEL,
-                  connection,
                   dispatch: (endpoint, payload) => manager.dispatch(endpoint, payload),
                 },
                 req,

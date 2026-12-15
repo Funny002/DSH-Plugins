@@ -13,7 +13,7 @@ dsh-skill-manager/
 ├── lib/
 │   ├── index.js           # Host 入口：SkillManager（Service）、配置 schema、RPC 分派
 │   ├── scanner.js         # 技能发现：根目录、frontmatter 解析/渲染、定义校验、原子写入、扫描缓存
-│   ├── channel.js         # 浏览器 RPC 通道（复用 Connection 的 unary envelope + 信任栅栏）
+│   ├── channel.js         # 浏览器 RPC 通道（复用 Connection 的 unary envelope；准入由 WebServer 认证路由负责）
 │   └── client.js          # 浏览器半侧：settings.section 页面（lazy-CJS factory 产物）
 └── test/
     ├── check-host.mjs     # 离线：frontmatter、调用语法、扫描、遮蔽、校验、路径约束、BOM/超大文件、扫描缓存
@@ -31,7 +31,7 @@ dsh-skill-manager/
 
 ```sh
 dsh plugin --profile web add ./dsh-skill-manager              # 本地目录：pnpm 链接该 checkout
-dsh plugin --profile web add ./dsh-skill-manager-0.3.0.tgz    # 或交付 tarball
+dsh plugin --profile web add ./dsh-skill-manager-0.3.1.tgz    # 或交付 tarball
 dsh plugin --profile web remove dsh-skill-manager             # 连带移除依赖与组合层
 ```
 
@@ -40,6 +40,7 @@ dsh plugin --profile web remove dsh-skill-manager             # 连带移除依�
 - 用 `dsh --profile web --dump-config` 可以看到 `# == dsh-skill-manager` 这一层，不启动也能确认组合正确。
 - 以 `link:` 安装的 checkout 保留自己的 `node_modules`：`pnpm install` 一次的产物（`dependencies` 是 `yaml`，`devDependencies` 是 cordis/schemastery，用于本地跑测试）。改宿主代码后**重启 profile** 即生效；只改 `lib/client.js` 时刷新页面即可。
 - 本包的 `peerDependencies` 只有 `@deepseek-ai/cordis` 与 `@deepseek-ai/schemastery`。Cordis 的服务协议走 `Symbol.for`，链接安装时宿主与本包的副本可以共存。
+- 兼容性：`engines.dsh` 声明为 `^0.3.0-rc.2`，面向带 WebServer 路由准入（`auth: 'required'`）的 DSH 0.3.x 宿主；DSH 在安装与 profile 启动时按这个范围判定兼容性。旧版依赖已移除的 `connection.requestRejection` 的宿主不在支持范围内。
 
 ## 技能根目录
 
@@ -127,6 +128,7 @@ metadata:
 4. 写入是**原子替换**：同目录、进程内唯一的临时文件 + `rename`（失败时清理临时文件）。新建与复制走**独占发布**（临时文件 `link` 到目标，目标已存在则 `EEXIST`，没有「先检查后写入」的竞态；不支持硬链接的文件系统退化为 `wx` 独占创建）。改名时先移动目录（目录包）或文件（扁平），再写 `SKILL.md`，因此资源文件跟着走；改名后的写入失败会把路径移回原处并在错误里说明。未知 frontmatter 键从原文件读出后原样写回，`disable-model-invocation` 与 `user-invocable` 永远显式写出，页面开关与文件不会漂移。
 5. 路径约束：只写根目录内的文件（`writeSkillFile` 用 `isInside` 拒绝越界目标）；删除目录包前拒绝删除根目录本身，也拒绝删除根目录之外的位置；新建/改名会拒绝引入**新的**同名遮蔽（磁盘上已经存在的遮蔽行仍可编辑、改名或复制）。`resolveCatalog` 按 realpath 丢弃重复条目，同一个文件永远不会解析成两个技能。
 6. 技能内容由 `skill-filesystem` 自己的 watcher 索引：保存后下一次目录刷新即可见，**不需要重启**。设置页的 `state` 是本插件的视图，不读 registry 缓存，因此不会显示过期目录。
+7. **浏览器通道的认证由 WebServer 准入负责。** `/skill-manager` 只在 `webServer` 服务可用时注册为前缀路由，并显式声明 `auth: 'required'`（与当前默认值相同，作为纵深防御）；`connection` 不再是 Host 侧依赖。DSH WebServer 在调用 handler 前完成准入：需要有效的已认证 Peer；凭据校验（Token 等认证 Provider）与 Host/Origin 来源校验（Connection 的授权监听器）由宿主完成；未通过准入的请求由 WebServer 直接拒绝（状态码由宿主决定，可能是 401/403/503），不会到达本插件。`lib/channel.js` 不再调用已移除的 `connection.requestRejection`，也没有自己的 401/403 分支。
 
 **Browser 半侧**（`lib/client.js`）
 
@@ -134,6 +136,8 @@ metadata:
 - 8 秒轮询 `state`；快照未变化时不更新 state（见上「轮询开销」）；每次变更优先使用回执里的 `snapshot` 立即刷新；正文按卡片按需读取，缓存上限 32 条、任何写入后缓存清空、正文面板收起。
 
 **RPC 端点**（`POST /skill-manager/<endpoint>`）
+
+**认证与准入**：`/skill-manager` 是 `ctx.webServer.register({ kind: 'prefix', path: '/skill-manager', auth: 'required', handler })` 注册的前缀路由；`auth: 'required'` 是当前 DSH 的默认值，这里显式写出。只有通过 WebServer 准入、带有效 Peer 的请求才会进入 handler：凭据与 Host/Origin 来源校验由宿主完成（Token 等认证 Provider 与 Connection 的授权监听器），未通过者在进入插件前就被 WebServer 拒绝（401/403/503 由宿主决定）。插件自身不读取 cookie、不做来源校验、也不返回 401/403；路由只在 `webServer` 可用时注册，并随插件卸载移除。`connection` 只是浏览器半侧 `ctx.connection.rpc.call` 使用的传输服务。
 
 | endpoint | 载荷 | 返回 |
 | --- | --- | --- |
@@ -150,7 +154,7 @@ metadata:
 | `discard` | `{ path }` | 删除一个**当前**异常条目的回执 + `snapshot`；正常技能会被拒绝 |
 | `refresh` | `{}` | 重新扫描后的 `snapshot` |
 
-业务失败以 `200` + `{ ok: false, error }` 返回（浏览器半侧折叠成错误提示）；只有传输层问题用非 200：`401/403`（信任栅栏）、`404`（路径不是本通道或方法不对）、`413`（请求体超过 1 MiB，先回响应再关连接）、`415`（非 JSON content-type）、`400`（JSON 解析失败或请求中断）。
+业务失败以 `200` + `{ ok: false, error }` 返回（浏览器半侧折叠成错误提示）；只有传输层问题用非 200：`404`（路径不是本通道或方法不对）、`413`（请求体超过 1 MiB，先回响应再关连接）、`415`（非 JSON content-type）、`400`（JSON 解析失败或请求中断）。认证与来源拒绝（`401/403/503`）发生在请求到达本通道之前，由 DSH WebServer 的路由准入负责（见上「认证与准入」）。
 
 ## 验证
 
@@ -159,7 +163,7 @@ metadata:
 ```sh
 node test/check-host.mjs        # frontmatter、调用语法、扫描、遮蔽、校验、路径约束、BOM/超大文件、扫描缓存
 node test/check-service.mjs     # 真实 Cordis Context 上的 CRUD、改名、复制、导入、遮蔽、异常条目删除
-node test/check-channel.mjs     # RPC envelope、401/403/404/413/415/400 分支、断开与超大请求
+node test/check-channel.mjs     # RPC envelope、404/413/415/400 分支、无 connection 依赖的通道、auth:'required' 前缀路由注册、断开与超大请求
 node test/check-client.mjs      # bundle 注册、文案完整性、组件可渲染、轮询节流与展示层断言
 node test/bench-scan.mjs        # 扫描耗时（默认 400 个合成技能，--skills/--scans/--scanner 可调）
 node test/preview-panel.mjs panel-preview.html   # 渲染静态面板（可再用无头浏览器截图检查排版）

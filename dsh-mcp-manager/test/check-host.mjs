@@ -6,6 +6,7 @@
  *   node test/check-host.mjs
  */
 import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -16,7 +17,7 @@ const check = (label, condition, detail = '') => {
   failures.push(`${label}${detail === '' ? '' : `: ${detail}`}`)
 }
 
-const { Config, VERSION, normalizeReconnect, normalizeServer, inject, name: pluginName } = await import(lib('index.js'))
+const { Config, VERSION, apply, normalizeReconnect, normalizeServer, inject, name: pluginName } = await import(lib('index.js'))
 const naming = await import(lib('naming.js'))
 const patchFile = await import(lib('patch-file.js'))
 const supervisor = await import(lib('supervisor.js'))
@@ -330,6 +331,121 @@ patchFile.writeManagedServers(freshFile, [], { mode: 'override' })
 const freshText = readFileSync(freshFile, 'utf8')
 check('a missing patch file is created with the stock header', freshText.includes('# Your patch layer'))
 check('a fresh file gets an empty servers list', freshText.includes('servers: []'))
+
+// ── browser route registration (current DSH admission) ──────────────────────
+// Exercise the real plugin entry (`apply`) against a minimal Cordis-shaped
+// context. WebServer owns admission, so the plugin must inject only `webServer`
+// and register the channel as an auth-required prefix route; the handler it
+// registers must then serve without any Connection service present.
+{
+  const logger = { info() {}, warn() {}, error() {} }
+  const registrations = []
+  const injected = []
+  const disposers = []
+  const services = new Map()
+  const effect = (execute) => {
+    const dispose = execute()
+    if (typeof dispose === 'function') disposers.push(dispose)
+    return dispose
+  }
+  const root = {
+    reflect: {
+      provide(service, instance) {
+        services.set(service, instance)
+      },
+    },
+    get() {
+      return undefined
+    },
+    logger,
+    effect,
+    inject(deps, callback) {
+      injected.push(deps)
+      callback({
+        logger,
+        effect,
+        // Deliberately no `connection`: the channel must not depend on one.
+        webServer: {
+          register(route) {
+            registrations.push(route)
+            return () => {}
+          },
+        },
+      })
+    },
+  }
+  apply(root, { servers: [] })
+  const route = registrations[0]
+  check('the channel injects only webServer', injected.length === 1 && JSON.stringify(injected[0]) === '["webServer"]', JSON.stringify(injected))
+  check('the channel registers one route', registrations.length === 1, String(registrations.length))
+  check('the channel route is a prefix', route?.kind === 'prefix', String(route?.kind))
+  check('the channel route is /mcp-manager', route?.path === '/mcp-manager', String(route?.path))
+  check('the channel route requires auth', route?.auth === 'required', String(route?.auth))
+  check(
+    'a successful registration marks the channel live',
+    services.get('mcpManager')?.channel?.state === 'registered',
+    JSON.stringify(services.get('mcpManager')?.channel),
+  )
+
+  // Drive the exact handler the plugin registered, as WebServer would after
+  // admission, and verify the state RPC succeeds with no `connection` service.
+  if (typeof route?.handler === 'function') {
+    const request = new EventEmitter()
+    request.method = 'POST'
+    request.url = '/mcp-manager/state'
+    request.headers = { 'content-type': 'application/json' }
+    request.destroy = () => {}
+    let resolveEnd
+    const ended = new Promise((resolve) => {
+      resolveEnd = resolve
+    })
+    const response = {
+      status: 0,
+      body: '',
+      headersSent: false,
+      writableEnded: false,
+      writeHead(status) {
+        response.status = status
+        return response
+      },
+      end(body) {
+        response.body = body ?? ''
+        response.writableEnded = true
+        resolveEnd()
+      },
+    }
+    const payload = { type: 'client-request', rpcId: 'route-1', method: 'state', payload: { includeTools: false } }
+    setImmediate(() => {
+      request.emit('data', Buffer.from(JSON.stringify(payload), 'utf8'))
+      request.emit('end')
+    })
+    route.handler(request, response)
+    await Promise.race([
+      ended,
+      new Promise((resolve) => {
+        const timer = setTimeout(resolve, 1000)
+        if (typeof timer.unref === 'function') timer.unref()
+      }),
+    ])
+    let parsed
+    try {
+      parsed = JSON.parse(response.body)
+    } catch {
+      parsed = undefined
+    }
+    check(
+      'the registered handler serves state without a connection service',
+      response.status === 200 && parsed?.result?.ok === true,
+      `${response.status} ${response.body}`,
+    )
+    check(
+      'the registered handler reports the live channel and version',
+      parsed?.result?.value?.channel?.state === 'registered' && parsed?.result?.value?.version === VERSION,
+      response.body,
+    )
+  }
+  for (const dispose of disposers) await dispose()
+}
 
 if (failures.length > 0) {
   console.error(`host check FAILED (${failures.length})`)
